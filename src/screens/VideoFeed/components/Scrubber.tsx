@@ -1,4 +1,4 @@
-import {useCallback, useState} from 'react'
+import {useCallback, useEffect, useRef, useState} from 'react'
 import {View} from 'react-native'
 import {
   GestureDetector,
@@ -33,22 +33,31 @@ export const VIDEO_PLAYER_BOTTOM_INSET = 57
 export function Scrubber({
   active,
   player,
+  initialTime = 0,
+  onSeek,
   seekingAnimationSV,
   scrollGesture,
   children,
 }: {
   active: boolean
   player?: VideoPlayer
+  initialTime?: number
+  onSeek?: (time: number) => void
   seekingAnimationSV: SharedValue<number>
   scrollGesture: NativeGesture
   children?: React.ReactNode
 }) {
   const {width: screenWidth} = useSafeAreaFrame()
   const insets = useSafeAreaInsets()
-  const currentTimeSV = useSharedValue(0)
+  const currentTimeSV = useSharedValue(initialTime)
   const durationSV = useSharedValue(0)
   const [currentSeekTime, setCurrentSeekTime] = useState(0)
   const [duration, setDuration] = useState(0)
+  const hasUserSeekedRef = useRef(false)
+
+  useEffect(() => {
+    hasUserSeekedRef.current = false
+  }, [player])
 
   const updateTime = (currentTime: number, duration: number) => {
     'worklet'
@@ -71,8 +80,12 @@ export function Scrubber({
   )
 
   const seekBy = useCallback(
-    (time: number) => {
+    (time: number, targetTime: number, hasDuration: boolean) => {
       player?.seekBy(time)
+      if (hasDuration) {
+        hasUserSeekedRef.current = true
+        onSeek?.(targetTime)
+      }
 
       setTimeout(() => {
         scheduleOnUI(() => {
@@ -82,7 +95,7 @@ export function Scrubber({
         })
       }, 50)
     },
-    [player, isSeekingSV, seekingAnimationSV],
+    [player, onSeek, isSeekingSV, seekingAnimationSV],
   )
 
   const scrubPanGesture = usePanGesture({
@@ -106,15 +119,20 @@ export function Scrubber({
       'worklet'
       isSeekingSV.get()
 
+      const totalDuration = durationSV.get()
       const progress = evt.x / screenWidth
-      const newTime = clamp(progress * durationSV.get(), 0, durationSV.get())
+      const newTime = clamp(progress * totalDuration, 0, totalDuration)
+      const delta = newTime - currentTimeSV.get()
 
       // optimisically set the progress bar
       seekProgressSV.set(newTime)
+      if (totalDuration > 0) {
+        currentTimeSV.set(newTime)
+      }
 
       // it's seek by, so offset by the current time
       // seekBy sets isSeekingSV back to false, so no need to do that here
-      scheduleOnRN(seekBy, newTime - currentTimeSV.get())
+      scheduleOnRN(seekBy, delta, newTime, totalDuration > 0)
     },
   })
 
@@ -129,7 +147,9 @@ export function Scrubber({
     const currentTime = isSeekingSV.get()
       ? seekProgressSV.get()
       : currentTimeSV.get()
-    const progress = currentTime === 0 ? 0 : currentTime / durationSV.get()
+    const totalDuration = durationSV.get()
+    const progress =
+      currentTime === 0 || totalDuration === 0 ? 0 : currentTime / totalDuration
     const isSeeking = seekingAnimationSV.get()
     return {
       height: isSeeking * 3 + 1,
@@ -153,6 +173,8 @@ export function Scrubber({
       {player && active && (
         <PlayerListener
           player={player}
+          initialTime={initialTime}
+          hasUserSeekedRef={hasUserSeekedRef}
           setDuration={setDuration}
           updateTime={updateTime}
         />
@@ -230,13 +252,38 @@ export function Scrubber({
 
 function PlayerListener({
   player,
+  initialTime,
+  hasUserSeekedRef,
   setDuration,
   updateTime,
 }: {
   player: VideoPlayer
+  initialTime: number
+  hasUserSeekedRef: React.RefObject<boolean>
   setDuration: (duration: number) => void
   updateTime: (currentTime: number, duration: number) => void
 }) {
+  const syncFromPlayer = useCallback(() => {
+    const duration = player.duration
+    if (!Number.isFinite(duration) || duration <= 0) return
+    setDuration(Math.round(duration))
+    const time =
+      player.currentTime > 0 || hasUserSeekedRef.current
+        ? player.currentTime
+        : initialTime
+    scheduleOnUI(updateTime, time, duration)
+  }, [player, initialTime, hasUserSeekedRef, setDuration, updateTime])
+
+  useEffect(() => {
+    syncFromPlayer()
+  }, [syncFromPlayer])
+
+  useEventListener(player, 'statusChange', evt => {
+    if (evt.status === 'readyToPlay') {
+      syncFromPlayer()
+    }
+  })
+
   useEventListener(player, 'timeUpdate', evt => {
     const duration = player.duration
     if (duration !== 0) {
