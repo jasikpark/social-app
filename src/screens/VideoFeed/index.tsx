@@ -112,6 +112,10 @@ import {usePostFeedQuery as useFollowingV2PostFeedQuery} from '#/features/follow
 import {app} from '#/lexicons'
 import * as bsky from '#/types/bsky'
 import {Scrubber, VIDEO_PLAYER_BOTTOM_INSET} from './components/Scrubber'
+import {
+  createVideoFeedPlaybackState,
+  type VideoFeedPlaybackState,
+} from './playbackState'
 
 function createThreeVideoPlayers(
   sources?: [string, string, string],
@@ -285,6 +289,8 @@ function Feed() {
 
   const [currentIndex, setCurrentIndex] = useState(0)
 
+  const [playbackState] = useState(() => createVideoFeedPlaybackState())
+
   const scrollGesture = useNativeGesture()
 
   const renderItem: ListRenderItem<VideoItem> = useCallback(
@@ -308,10 +314,18 @@ function Feed() {
           scrollGesture={scrollGesture}
           feedContext={item.feedContext}
           reqId={item.reqId}
+          playbackState={playbackState}
         />
       )
     },
-    [players, currentIndex, isFocused, currentSources, scrollGesture],
+    [
+      players,
+      currentIndex,
+      isFocused,
+      currentSources,
+      scrollGesture,
+      playbackState,
+    ],
   )
 
   const updateVideoState = useCallback(
@@ -345,18 +359,36 @@ function Feed() {
       const currPlayerCurrentSource = currentSources[index % 3]
       const nextPlayerCurrentSource = currentSources[(index + 1) % 3]
 
+      const isModerationBlurred = Boolean(
+        currVideoModeration &&
+        (currVideoModeration.ui('contentView').blur ||
+          currVideoModeration.ui('contentMedia').blur),
+      )
+      const shouldAutoplay =
+        !isModerationBlurred &&
+        !(currVideo && playbackState.isPaused(currVideo))
+
       if (!players) {
         const args = ['', '', ''] satisfies [string, string, string]
         if (prevVideo) args[(index + 2) % 3] = prevVideo
         if (currVideo) args[index % 3] = currVideo
         if (nextVideo) args[(index + 1) % 3] = nextVideo
-        const [player1, player2, player3] = createThreeVideoPlayers(args)
+        const newPlayers = createThreeVideoPlayers(args)
 
-        setPlayers([player1, player2, player3])
+        setPlayers(newPlayers)
 
+        if (prevVideo) {
+          playbackState.restorePosition(newPlayers[(index + 2) % 3], prevVideo)
+        }
         if (currVideo) {
-          const currPlayer = [player1, player2, player3][index % 3]
-          currPlayer.play()
+          const currPlayer = newPlayers[index % 3]
+          playbackState.restorePosition(currPlayer, currVideo)
+          if (shouldAutoplay) {
+            currPlayer.play()
+          }
+        }
+        if (nextVideo) {
+          playbackState.restorePosition(newPlayers[(index + 1) % 3], nextVideo)
         }
       } else {
         const [player1, player2, player3] = players
@@ -366,27 +398,60 @@ function Feed() {
         const nextPlayer = [player1, player2, player3][(index + 1) % 3]
 
         if (prevVideo && prevVideo !== prevPlayerCurrentSource?.source) {
+          if (prevPlayerCurrentSource) {
+            playbackState.recordPosition(
+              prevPlayerCurrentSource.source,
+              prevPlayer,
+            )
+          }
           prevPlayer.replace(prevVideo)
+          playbackState.restorePosition(prevPlayer, prevVideo)
+        } else if (
+          prevPlayerCurrentSource &&
+          prevPlayerCurrentSource.source !== currVideo
+        ) {
+          playbackState.recordPosition(
+            prevPlayerCurrentSource.source,
+            prevPlayer,
+          )
         }
         prevPlayer.pause()
 
         if (currVideo) {
           if (currVideo !== currPlayerCurrentSource?.source) {
+            if (currPlayerCurrentSource) {
+              playbackState.recordPosition(
+                currPlayerCurrentSource.source,
+                currPlayer,
+              )
+            }
             currPlayer.replace(currVideo)
+            playbackState.restorePosition(currPlayer, currVideo)
           }
-          if (
-            currVideoModeration &&
-            (currVideoModeration.ui('contentView').blur ||
-              currVideoModeration.ui('contentMedia').blur)
-          ) {
-            currPlayer.pause()
-          } else {
+          if (shouldAutoplay) {
             currPlayer.play()
+          } else {
+            currPlayer.pause()
           }
         }
 
         if (nextVideo && nextVideo !== nextPlayerCurrentSource?.source) {
+          if (nextPlayerCurrentSource) {
+            playbackState.recordPosition(
+              nextPlayerCurrentSource.source,
+              nextPlayer,
+            )
+          }
           nextPlayer.replace(nextVideo)
+          playbackState.restorePosition(nextPlayer, nextVideo)
+        } else if (
+          nextPlayerCurrentSource &&
+          nextPlayerCurrentSource.source !== currVideo
+        ) {
+          playbackState.recordPosition(
+            nextPlayerCurrentSource.source,
+            nextPlayer,
+          )
         }
         nextPlayer.pause()
       }
@@ -417,12 +482,35 @@ function Feed() {
         setCurrentSources(updatedSources)
       }
     },
-    [videos, currentSources, players],
+    [videos, currentSources, players, playbackState],
   )
 
   const updateVideoStateInitially = useNonReactiveCallback(() => {
     updateVideoState(currentIndex)
   })
+
+  const saveAndReleasePlayers = useNonReactiveCallback(
+    (playersToRelease: [VideoPlayer, VideoPlayer, VideoPlayer]) => {
+      const activeSlot = currentIndex % 3
+      /*
+       * Record inactive slots before the active slot so the active player wins
+       * if a short (1- or 2-video) feed loads the same playlist in two slots.
+       */
+      for (const slot of [
+        (activeSlot + 1) % 3,
+        (activeSlot + 2) % 3,
+        activeSlot,
+      ]) {
+        const source = currentSources[slot]?.source
+        if (source) {
+          playbackState.recordPosition(source, playersToRelease[slot])
+        }
+      }
+      // manually release players when offscreen
+      playersToRelease.forEach(p => p.release())
+      setPlayers(null)
+    },
+  )
 
   useFocusEffect(
     useCallback(() => {
@@ -432,12 +520,10 @@ function Feed() {
       }
       return () => {
         if (players) {
-          // manually release players when offscreen
-          players.forEach(p => p.release())
-          setPlayers(null)
+          saveAndReleasePlayers(players)
         }
       }
-    }, [players, updateVideoStateInitially]),
+    }, [players, updateVideoStateInitially, saveAndReleasePlayers]),
   )
 
   const onViewableItemsChanged = useCallback(
@@ -505,6 +591,7 @@ let VideoItem = ({
   moderation,
   feedContext,
   reqId,
+  playbackState,
 }: {
   player?: VideoPlayer
   post: app.bsky.feed.defs.PostView
@@ -515,6 +602,7 @@ let VideoItem = ({
   moderation?: ModerationDecision
   feedContext: string | undefined
   reqId: string | undefined
+  playbackState: VideoFeedPlaybackState
 }): React.ReactNode => {
   const ax = useAnalytics()
   const postShadow = usePostShadow(post)
@@ -612,6 +700,7 @@ let VideoItem = ({
               active={active}
               scrollGesture={scrollGesture}
               moderation={moderation}
+              playbackState={playbackState}
             />
           )}
         </>
@@ -747,6 +836,11 @@ function VideoItemInner({
       player={player}
       nativeControls={false}
       contentFit={isTallAspectRatio(embed.aspectRatio) ? 'cover' : 'contain'}
+      onFirstFrameRender={() => {
+        if (IS_ANDROID && !isReady) {
+          setIsReady(true)
+        }
+      }}
       accessibilityIgnoresInvertColors
     />
   )
@@ -917,6 +1011,7 @@ function Overlay({
   active,
   scrollGesture,
   moderation,
+  playbackState,
 }: {
   player?: VideoPlayer
   post: Shadow<app.bsky.feed.defs.PostView>
@@ -924,6 +1019,7 @@ function Overlay({
   active: boolean
   scrollGesture: NativeGesture
   moderation: ModerationDecision
+  playbackState: VideoFeedPlaybackState
 }) {
   const {t: l} = useLingui()
   const t = useTheme()
@@ -953,8 +1049,9 @@ function Overlay({
   }))
 
   const onPressShow = useCallback(() => {
+    playbackState.setPaused(embed.playlist, false)
     player?.play()
-  }, [player])
+  }, [embed.playlist, playbackState, player])
 
   const mergedModui = useMemo(() => {
     const modui = moderation.ui('contentView')
@@ -988,7 +1085,15 @@ function Overlay({
       <Hider.Content>
         <View style={[a.absolute, a.inset_0, a.z_20]}>
           <View style={[a.flex_1]}>
-            {player && <PlayPauseTapArea player={player} post={post} />}
+            {player && (
+              <PlayPauseTapArea
+                player={player}
+                post={post}
+                onPausedChange={paused =>
+                  playbackState.setPaused(embed.playlist, paused)
+                }
+              />
+            )}
           </View>
 
           <LinearGradient
@@ -1093,6 +1198,10 @@ function Overlay({
             <Scrubber
               active={active}
               player={player}
+              initialTime={playbackState.getCurrentTime(embed.playlist)}
+              onSeek={time =>
+                playbackState.setCurrentTime(embed.playlist, time)
+              }
               seekingAnimationSV={seekingAnimationSV}
               scrollGesture={scrollGesture}>
               <ThreadComposePrompt
@@ -1228,9 +1337,11 @@ function VideoItemPlaceholder({
 function PlayPauseTapArea({
   player,
   post,
+  onPausedChange,
 }: {
   player: VideoPlayer
   post: Shadow<app.bsky.feed.defs.PostView>
+  onPausedChange: (paused: boolean) => void
 }) {
   const {t: l} = useLingui()
   const doubleTapRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1262,8 +1373,10 @@ function PlayPauseTapArea({
     try {
       if (player.playing) {
         player.pause()
+        onPausedChange(true)
       } else {
         player.play()
+        onPausedChange(false)
       }
     } catch (err) {
       logger.error('Could not toggle play/pause', {safeMessage: err})
